@@ -1,0 +1,1156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Jamabandi Analyzer</title>
+<script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,wght@0,300;0,400;0,500;0,600;1,400&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet"/>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html { font-size: 16px; }
+  body {
+    font-family: 'DM Sans', system-ui, sans-serif;
+    background: #F0F2F5;
+    color: #1A202C;
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+  :root {
+    --blue-50:#EFF6FF; --blue-100:#DBEAFE; --blue-200:#BFDBFE;
+    --blue-400:#60A5FA; --blue-500:#3B82F6; --blue-600:#2563EB;
+    --blue-700:#1D4ED8; --blue-800:#1E40AF; --blue-900:#1E3A8A;
+    --slate-50:#F8FAFC; --slate-100:#F1F5F9; --slate-200:#E2E8F0;
+    --slate-300:#CBD5E1; --slate-400:#94A3B8; --slate-500:#64748B;
+    --slate-600:#475569; --slate-700:#334155; --slate-800:#1E293B; --slate-900:#0F172A;
+    --green-50:#F0FDF4; --green-100:#DCFCE7; --green-500:#22C55E;
+    --green-600:#16A34A; --green-700:#15803D;
+    --amber-50:#FFFBEB; --amber-100:#FEF3C7; --amber-500:#F59E0B; --amber-700:#B45309;
+    --red-50:#FEF2F2; --red-100:#FEE2E2; --red-500:#EF4444; --red-700:#B91C1C;
+    --purple-50:#FAF5FF; --purple-100:#EDE9FE; --purple-600:#7C3AED; --purple-700:#6D28D9;
+  }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.35} }
+  @keyframes spin { from{transform:rotate(0deg)} to{transform:rotate(360deg)} }
+  @keyframes fadeIn { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:translateY(0)} }
+  @keyframes slideIn { from{opacity:0;transform:translateX(-6px)} to{opacity:1;transform:translateX(0)} }
+  .fade-in { animation: fadeIn 0.35s ease forwards; }
+  .slide-in { animation: slideIn 0.3s ease forwards; }
+  input[type="checkbox"] { width:15px; height:15px; cursor:pointer; accent-color:var(--blue-600); }
+  textarea { resize: vertical; }
+  ::-webkit-scrollbar { width:6px; height:6px; }
+  ::-webkit-scrollbar-track { background:transparent; }
+  ::-webkit-scrollbar-thumb { background:var(--slate-300); border-radius:3px; }
+  ::-webkit-scrollbar-thumb:hover { background:var(--slate-400); }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useRef, useCallback, useEffect } = React;
+
+/* ── MATH ENGINE ── */
+const MARLA_TO_SQYD = 30.25, MARLAS_PER_KANAL = 20;
+function parseKanalMarla(str) {
+  if (!str) return 0;
+  const s = String(str).trim();
+  const km = s.match(/(\d+)\s*[Kk]\w*\s*(\d+)\s*[Mm]/);
+  if (km) return (parseInt(km[1]) * MARLAS_PER_KANAL + parseInt(km[2])) * MARLA_TO_SQYD;
+  const m = s.match(/(\d+)\s*[Mm]/);
+  if (m) return parseInt(m[1]) * MARLA_TO_SQYD;
+  return parseFloat(s) || 0;
+}
+function calcOwnerArea(num, den, areaStr) {
+  const total = parseKanalMarla(areaStr);
+  if (!den || den === 0) return total;
+  return (num / den) * total;
+}
+
+/* ── DEFAULT SYSTEM PROMPT ── */
+const DEFAULT_SYSTEM_PROMPT =
+`You are a specialized Revenue Record Data Extractor for Punjabi Jamabandi land records.
+Analyze the provided PDF carefully.
+
+1. List EVERY owner from Column 3. Do not skip any row.
+2. Cross-reference with Column 8 (Sharah/Remarks):
+   - If an owner sold/transferred share (Bey = Sale, Hiba = Gift, Tabadla = Exchange), note the exact reduction in hissa.
+   - If the entire share is transferred, set hissa_numerator to 0 and status to "Sold (Full)".
+   - If partial, set status to "Sold (Partial)" and reduce the numerator accordingly.
+3. Detect "Rahan" (mortgage/loan) -> status = "Mortgaged"
+4. Detect "Stay Order" -> status = "Stay Order"
+5. Translate ALL Gurmukhi script and phonetic Punjabi names to English.
+6. Return ONLY a valid JSON array with absolutely no markdown formatting, no code fences, no preamble or explanation.
+
+Each element must have EXACTLY these fields:
+{
+  "name": "string (English)",
+  "relation_type": "S/O or D/O or W/O or B/O",
+  "relation_name": "string (English)",
+  "hissa_numerator": number,
+  "hissa_denominator": number,
+  "total_area": "string like '2K 5M' for 2 Kanal 5 Marla",
+  "status": "Clear|Mortgaged|Stay Order|Sold (Partial)|Sold (Full)",
+  "column_8_summary": "string"
+}`;
+
+/* ── HISTORY HELPERS ── */
+const HISTORY_KEY = 'jama_history';
+function loadHistory() {
+  try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]'); } catch { return []; }
+}
+function saveHistory(entries) {
+  try { localStorage.setItem(HISTORY_KEY, JSON.stringify(entries.slice(0, 30))); } catch {}
+}
+
+/* ── ICONS ── */
+const PATHS = {
+  settings:      "M12 15a3 3 0 100-6 3 3 0 000 6z M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-2 2 2 2 0 01-2-2v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83 0 2 2 0 010-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 01-2-2 2 2 0 012-2h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 010-2.83 2 2 0 012.83 0l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 012-2 2 2 0 012 2v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 0 2 2 0 010 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 012 2 2 2 0 01-2 2h-.09a1.65 1.65 0 00-1.51 1z",
+  upload:        "M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4 M17 8l-5-5-5 5 M12 3v12",
+  download:      "M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4 M7 10l5 5 5-5 M12 15V3",
+  check:         "M20 6L9 17l-5-5",
+  arrowLeft:     "M19 12H5 M12 5l-7 7 7 7",
+  eye:           "M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z M12 12m-3 0a3 3 0 106 0 3 3 0 00-6 0",
+  eyeOff:        "M17.94 17.94A10.07 10.07 0 0112 20c-7 0-11-8-11-8a18.45 18.45 0 015.06-5.94 M9.9 4.24A9.12 9.12 0 0112 4c7 0 11 8 11 8a18.5 18.5 0 01-2.16 3.19 M1 1l22 22",
+  fileText:      "M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z M14 2v6h6 M16 13H8 M16 17H8 M10 9H8",
+  alertTriangle: "M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z M12 9v4 M12 17h.01",
+  x:             "M18 6L6 18 M6 6l12 12",
+  key:           "M21 2l-2 2m-7.61 7.61a5.5 5.5 0 11-7.778 7.778 5.5 5.5 0 017.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4",
+  globe:         "M12 2a10 10 0 100 20A10 10 0 0012 2z M2 12h20 M12 2a15.3 15.3 0 010 20 15.3 15.3 0 010-20z",
+  trash:         "M3 6h18 M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6 M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2",
+  info:          "M12 22c5.523 0 10-4.477 10-10S17.523 2 12 2 2 6.477 2 12s4.477 10 10 10z M12 16v-4 M12 8h.01",
+  terminal:      "M4 17l6-6-6-6 M12 19h8",
+  clock:         "M12 22c5.523 0 10-4.477 10-10S17.523 2 12 2 2 6.477 2 12s4.477 10 10 10z M12 6v6l4 2",
+  chevronRight:  "M9 18l6-6-6-6",
+  refresh:       "M23 4v6h-6 M1 20v-6h6 M3.51 9a9 9 0 0114.85-3.36L23 10 M1 14l4.64 4.36A9 9 0 0020.49 15",
+};
+
+function Icon({ name, size=16, color="currentColor", style:s }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none"
+      stroke={color} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" style={s}>
+      <path d={PATHS[name]}/>
+    </svg>
+  );
+}
+
+/* ── ROUTER ── */
+function useRoute() {
+  const [route, setRoute] = useState(window.location.hash || '#/');
+  useEffect(() => {
+    const h = () => setRoute(window.location.hash || '#/');
+    window.addEventListener('hashchange', h);
+    return () => window.removeEventListener('hashchange', h);
+  }, []);
+  return { route, navigate: r => { window.location.hash = r; } };
+}
+
+/* ── STEPS ── */
+const STEPS = [
+  { id:'extract',   label:'Extracting Tables',          desc:'Reading PDF structure and raw text' },
+  { id:'hissa',     label:'Calculating Hissa',          desc:'Computing ownership share fractions' },
+  { id:'subtract',  label:'Applying Subtraction Logic', desc:'Detecting Bey, Hiba, Tabadla entries' },
+  { id:'status',    label:'Identifying Encumbrances',   desc:'Flagging Rahan and Stay Orders' },
+  { id:'translate', label:'Translating to English',     desc:'Gurmukhi to English via Gemini AI' },
+];
+
+/* ── STATUS BADGE ── */
+const STATUS_STYLES = {
+  'Clear':          { bg:'#F0FDF4', color:'#15803D', border:'#86EFAC', dot:'#22C55E' },
+  'Mortgaged':      { bg:'#FFFBEB', color:'#92400E', border:'#FCD34D', dot:'#F59E0B' },
+  'Stay Order':     { bg:'#FEF2F2', color:'#B91C1C', border:'#FCA5A5', dot:'#EF4444' },
+  'Sold (Partial)': { bg:'#EFF6FF', color:'#1D4ED8', border:'#93C5FD', dot:'#3B82F6' },
+  'Sold (Full)':    { bg:'#F8FAFC', color:'#64748B', border:'#CBD5E1', dot:'#94A3B8' },
+};
+function StatusBadge({ status }) {
+  const s = STATUS_STYLES[status] || STATUS_STYLES['Clear'];
+  return (
+    <span style={{ display:'inline-flex', alignItems:'center', gap:5,
+      padding:'3px 9px', borderRadius:20, fontSize:11.5, fontWeight:500,
+      background:s.bg, color:s.color, border:`1px solid ${s.border}`, whiteSpace:'nowrap' }}>
+      <span style={{ width:6, height:6, borderRadius:'50%', background:s.dot, flexShrink:0 }}/>
+      {status}
+    </span>
+  );
+}
+
+/* ══════════════════════════════════════════════════════
+   SETTINGS PAGE
+══════════════════════════════════════════════════════ */
+function SettingsPage({ navigate }) {
+  const [apiKey,      setApiKey]      = useState(() => localStorage.getItem('gemini_api_key') || '');
+  const [showKey,     setShowKey]     = useState(false);
+  const [langEnabled, setLangEnabled] = useState(() => localStorage.getItem('lang_pa_en') !== 'off');
+  const [verifyState, setVerifyState] = useState('idle');
+  const [saved,       setSaved]       = useState(false);
+  const [sysPrompt,   setSysPrompt]   = useState(() => localStorage.getItem('system_prompt') || DEFAULT_SYSTEM_PROMPT);
+
+  const isModified = sysPrompt !== DEFAULT_SYSTEM_PROMPT && sysPrompt !== (localStorage.getItem('system_prompt') || DEFAULT_SYSTEM_PROMPT);
+
+  const handleSave = () => {
+    localStorage.setItem('gemini_api_key', apiKey);
+    localStorage.setItem('lang_pa_en', langEnabled ? 'on' : 'off');
+    localStorage.setItem('system_prompt', sysPrompt);
+    setSaved(true);
+    setTimeout(() => setSaved(false), 2500);
+  };
+
+  const handleVerify = async () => {
+    if (!apiKey.trim()) { setVerifyState('error'); return; }
+    setVerifyState('checking');
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey.trim()}`);
+      setVerifyState(r.ok ? 'ok' : 'error');
+    } catch { setVerifyState('error'); }
+  };
+
+  const cardStyle = {
+    background:'#fff', borderRadius:14, border:'1px solid var(--slate-200)',
+    overflow:'hidden', marginBottom:'1.25rem', boxShadow:'0 1px 3px rgba(0,0,0,0.04)'
+  };
+  const cardHeader = (icon, iconBg, iconColor, title, sub) => (
+    <div style={{ padding:'1.1rem 1.5rem', borderBottom:'1px solid var(--slate-100)', display:'flex', alignItems:'center', gap:10 }}>
+      <div style={{ width:32, height:32, borderRadius:8, background:iconBg, display:'flex', alignItems:'center', justifyContent:'center', flexShrink:0 }}>
+        <Icon name={icon} size={15} color={iconColor}/>
+      </div>
+      <div style={{ flex:1 }}>
+        <div style={{ fontSize:13.5, fontWeight:600, color:'var(--slate-800)' }}>{title}</div>
+        <div style={{ fontSize:12, color:'var(--slate-400)', marginTop:1 }}>{sub}</div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="fade-in" style={{ maxWidth:680, margin:'0 auto', padding:'2.5rem 1.25rem' }}>
+      <button onClick={() => navigate('#/')}
+        style={{ display:'flex', alignItems:'center', gap:6, background:'none', border:'none',
+          color:'var(--slate-500)', cursor:'pointer', fontSize:13.5, marginBottom:'2rem',
+          padding:'4px 0', fontFamily:'inherit' }}>
+        <Icon name="arrowLeft" size={15}/> Back to Analyzer
+      </button>
+
+      <h1 style={{ fontSize:26, fontWeight:600, color:'var(--slate-900)', marginBottom:4, letterSpacing:'-0.02em' }}>Settings</h1>
+      <p style={{ color:'var(--slate-500)', fontSize:14, marginBottom:'2rem', lineHeight:1.6 }}>
+        Configure your API connection, AI behavior, and processing preferences.
+      </p>
+
+      {/* ── API KEY ── */}
+      <div style={cardStyle}>
+        {cardHeader('key','var(--blue-50)','var(--blue-600)','Gemini API Key','Required for PDF parsing and Gurmukhi to English translation')}
+        <div style={{ padding:'1.25rem 1.5rem' }}>
+          <div style={{ display:'flex', gap:8, marginBottom:10 }}>
+            <div style={{ position:'relative', flex:1 }}>
+              <input type={showKey?'text':'password'} value={apiKey}
+                onChange={e => { setApiKey(e.target.value); setVerifyState('idle'); }}
+                placeholder="AIzaSy..."
+                style={{ width:'100%', padding:'10px 40px 10px 13px', borderRadius:8,
+                  border:'1px solid var(--slate-200)', fontSize:13.5,
+                  fontFamily:"'DM Mono',monospace", outline:'none',
+                  background:'var(--slate-50)', color:'var(--slate-800)' }}/>
+              <button onClick={() => setShowKey(v=>!v)}
+                style={{ position:'absolute', right:10, top:'50%', transform:'translateY(-50%)',
+                  background:'none', border:'none', cursor:'pointer', color:'var(--slate-400)', padding:2 }}>
+                <Icon name={showKey?'eyeOff':'eye'} size={14}/>
+              </button>
+            </div>
+            {apiKey && (
+              <button onClick={() => { setApiKey(''); localStorage.removeItem('gemini_api_key'); setVerifyState('idle'); }}
+                style={{ padding:'10px 12px', borderRadius:8, border:'1px solid var(--slate-200)', background:'#fff', color:'var(--slate-500)', cursor:'pointer' }}>
+                <Icon name="trash" size={14}/>
+              </button>
+            )}
+          </div>
+          <div style={{ display:'flex', gap:8, alignItems:'center', flexWrap:'wrap' }}>
+            <button onClick={handleVerify}
+              style={{ padding:'9px 18px', borderRadius:8, border:'none',
+                background: verifyState==='ok' ? 'var(--green-600)' : 'var(--slate-800)',
+                color:'#fff', cursor:'pointer', fontSize:13, fontWeight:500, fontFamily:'inherit',
+                display:'flex', alignItems:'center', gap:6 }}>
+              {verifyState==='checking'
+                ? <><span style={{ width:13,height:13,border:'2px solid rgba(255,255,255,0.4)',borderTopColor:'#fff',borderRadius:'50%',display:'inline-block',animation:'spin 0.7s linear infinite' }}/> Checking...</>
+                : verifyState==='ok' ? <><Icon name="check" size={13} color="#fff"/> Verified</> : 'Check Connection'}
+            </button>
+            {verifyState==='ok'    && <span style={{ fontSize:13, color:'var(--green-700)', display:'flex', alignItems:'center', gap:5 }}><Icon name="check" size={13} color="var(--green-600)"/> Valid key</span>}
+            {verifyState==='error' && <span style={{ fontSize:13, color:'var(--red-700)',   display:'flex', alignItems:'center', gap:5 }}><Icon name="x"     size={13} color="var(--red-500)"/>  Connection failed</span>}
+          </div>
+          <div style={{ marginTop:'1rem', padding:'10px 12px', borderRadius:8, background:'var(--blue-50)', border:'1px solid var(--blue-100)', display:'flex', gap:8, alignItems:'flex-start' }}>
+            <Icon name="info" size={14} color="var(--blue-500)" style={{ marginTop:1, flexShrink:0 }}/>
+            <p style={{ fontSize:12, color:'var(--blue-700)', lineHeight:1.55, margin:0 }}>
+              Get a free key at <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noreferrer" style={{ color:'var(--blue-700)', fontWeight:500 }}>aistudio.google.com</a>. Stored only in your browser.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* ── SYSTEM INSTRUCTIONS ── */}
+      <div style={cardStyle}>
+        <div style={{ padding:'1.1rem 1.5rem', borderBottom:'1px solid var(--slate-100)', display:'flex', alignItems:'center', gap:10 }}>
+          <div style={{ width:32, height:32, borderRadius:8, background:'var(--purple-100)', display:'flex', alignItems:'center', justifyContent:'center', flexShrink:0 }}>
+            <Icon name="terminal" size={15} color="var(--purple-600)"/>
+          </div>
+          <div style={{ flex:1 }}>
+            <div style={{ fontSize:13.5, fontWeight:600, color:'var(--slate-800)' }}>System Instructions</div>
+            <div style={{ fontSize:12, color:'var(--slate-400)', marginTop:1 }}>Controls how the AI reads and interprets your Jamabandi PDF</div>
+          </div>
+          <button onClick={() => setSysPrompt(DEFAULT_SYSTEM_PROMPT)}
+            title="Reset to default"
+            style={{ display:'flex', alignItems:'center', gap:5, padding:'5px 11px', borderRadius:6,
+              border:'1px solid var(--slate-200)', background:'var(--slate-50)', color:'var(--slate-500)',
+              cursor:'pointer', fontSize:12, fontFamily:'inherit', flexShrink:0 }}>
+            <Icon name="refresh" size={12}/> Reset
+          </button>
+        </div>
+        <div style={{ padding:'1.25rem 1.5rem' }}>
+          <div style={{ marginBottom:12, padding:'9px 13px', borderRadius:8,
+            background:'var(--purple-50)', border:'1px solid var(--purple-100)',
+            display:'flex', gap:8, alignItems:'flex-start' }}>
+            <Icon name="info" size={13} color="var(--purple-600)" style={{ marginTop:2, flexShrink:0 }}/>
+            <p style={{ fontSize:12, color:'var(--purple-700)', lineHeight:1.6, margin:0 }}>
+              This prompt is sent to Gemini before your PDF. Customize it to adjust extraction rules,
+              add district-specific column mappings, or change output behavior.
+              Keep the JSON schema intact — the app depends on it for calculations.
+            </p>
+          </div>
+          <textarea
+            value={sysPrompt}
+            onChange={e => setSysPrompt(e.target.value)}
+            rows={15}
+            style={{ width:'100%', padding:'12px 14px', borderRadius:8,
+              border:'1px solid var(--slate-200)', fontSize:12.5,
+              fontFamily:"'DM Mono',monospace", outline:'none',
+              background:'var(--slate-50)', color:'var(--slate-700)',
+              lineHeight:1.7, minHeight:240 }}
+          />
+          <div style={{ marginTop:8, display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+            <span style={{ fontSize:11.5, color:'var(--slate-400)' }}>
+              {sysPrompt.length} chars · Takes effect on next upload
+            </span>
+            {sysPrompt !== DEFAULT_SYSTEM_PROMPT && (
+              <span style={{ fontSize:12, color:'var(--amber-700)', display:'flex', alignItems:'center', gap:4 }}>
+                <Icon name="info" size={12} color="var(--amber-500)"/> Custom instructions active
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* ── LANGUAGE ── */}
+      <div style={cardStyle}>
+        {cardHeader('globe','var(--slate-100)','var(--slate-600)','Language Settings','Controls translation behavior during processing')}
+        <div style={{ padding:'1.25rem 1.5rem' }}>
+          <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+            <div>
+              <div style={{ fontSize:14, color:'var(--slate-700)', fontWeight:500, marginBottom:2 }}>Punjabi to English Translation</div>
+              <div style={{ fontSize:12.5, color:'var(--slate-400)' }}>Translate all Gurmukhi names and text to English</div>
+            </div>
+            <button onClick={() => setLangEnabled(v=>!v)}
+              style={{ width:46, height:26, borderRadius:13, border:'none', cursor:'pointer',
+                transition:'background 0.25s', position:'relative', padding:0, flexShrink:0,
+                background: langEnabled ? 'var(--blue-600)' : 'var(--slate-300)' }}>
+              <span style={{ position:'absolute', top:3, width:20, height:20, borderRadius:'50%',
+                background:'#fff', transition:'left 0.25s', left: langEnabled ? 23 : 3,
+                display:'block', boxShadow:'0 1px 3px rgba(0,0,0,0.15)' }}/>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* ── SAVE ── */}
+      <button onClick={handleSave}
+        style={{ width:'100%', padding:'13px', borderRadius:10, border:'none',
+          background: saved ? 'var(--green-600)' : 'var(--blue-700)',
+          color:'#fff', cursor:'pointer', fontSize:15, fontWeight:500, fontFamily:'inherit',
+          display:'flex', alignItems:'center', justifyContent:'center', gap:7, transition:'background 0.3s' }}>
+        {saved ? <><Icon name="check" size={16} color="#fff"/> Saved!</> : 'Save Settings'}
+      </button>
+    </div>
+  );
+}
+
+/* ══════════════════════════════════════════════════════
+   SHARED RESULTS TABLE
+══════════════════════════════════════════════════════ */
+function ResultsTable({ rows, fileName, onClose, isHistory }) {
+  const [selected,   setSelected]   = useState(() => {
+    const s = {};
+    rows.forEach(r => { if (r.status !== 'Sold (Full)') s[r.id] = true; });
+    return s;
+  });
+  const [sortCol,    setSortCol]    = useState(null);
+  const [sortDir,    setSortDir]    = useState('asc');
+  const [searchTerm, setSearchTerm] = useState('');
+
+  const filtered = rows.filter(r =>
+    !searchTerm ||
+    r.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
+    r.relation_name.toLowerCase().includes(searchTerm.toLowerCase())
+  );
+  const sorted = [...filtered].sort((a, b) => {
+    if (!sortCol) return 0;
+    let va = a[sortCol], vb = b[sortCol];
+    if (typeof va === 'string') { va = va.toLowerCase(); vb = vb.toLowerCase(); }
+    return sortDir === 'asc' ? (va > vb ? 1 : -1) : (va < vb ? 1 : -1);
+  });
+
+  const totalKulRakba = rows.reduce((s, r) => s + (r.calculatedArea || 0), 0);
+  const selectedArea  = rows.filter(r => selected[r.id]).reduce((s, r) => s + (r.calculatedArea || 0), 0);
+  const encumbrances  = rows.filter(r => r.status !== 'Clear').length;
+  const selectedCount = Object.values(selected).filter(Boolean).length;
+  const allSelected   = rows.length > 0 && rows.every(r => selected[r.id]);
+  const someSelected  = selectedCount > 0 && !allSelected;
+
+  const toggleAll = () => {
+    if (allSelected || someSelected) { setSelected({}); }
+    else { const s = {}; rows.forEach(r => { s[r.id] = true; }); setSelected(s); }
+  };
+  const handleSort = col => {
+    if (sortCol === col) setSortDir(d => d === 'asc' ? 'desc' : 'asc');
+    else { setSortCol(col); setSortDir('asc'); }
+  };
+
+  const downloadExcel = () => {
+    const sel = rows.filter(r => selected[r.id]);
+    const hdr = ['Name','Relation','Relation Name','Hissa','Total Area','Area (Sq Yd)','Status','Remarks'];
+    const body = sel.map(r => [r.name,r.relation_type,r.relation_name,r.hissa,r.total_area,r.calculatedArea,r.status,r.remarks]);
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet([hdr,...body]);
+    ws['!cols'] = [{wch:22},{wch:10},{wch:22},{wch:12},{wch:13},{wch:15},{wch:16},{wch:35}];
+    XLSX.utils.book_append_sheet(wb, ws, 'Jamabandi Records');
+    const sum = [['Summary'],[''],['File',fileName],['Total Owners',rows.length],['Exported',sel.length],
+      ['Kul Rakba (sq yd)',totalKulRakba],['Selected (sq yd)',selectedArea],['Encumbrances',encumbrances],
+      ['Generated',new Date().toLocaleString()]];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(sum), 'Summary');
+    XLSX.writeFile(wb, `jamabandi_${Date.now()}.xlsx`);
+  };
+
+  const SortTh = ({ col, children }) => (
+    <th onClick={() => handleSort(col)}
+      style={{ padding:'11px 14px', textAlign:'left', fontWeight:500, cursor:'pointer',
+        userSelect:'none', whiteSpace:'nowrap', fontSize:12.5, letterSpacing:'0.02em',
+        color: sortCol===col ? 'var(--blue-700)' : 'var(--slate-500)' }}>
+      {children}{sortCol===col ? (sortDir==='asc'?' ↑':' ↓') : ''}
+    </th>
+  );
+
+  return (
+    <div className="fade-in">
+      {/* Toolbar */}
+      <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between',
+        marginBottom:'1.1rem', gap:12, flexWrap:'wrap' }}>
+        <div>
+          <div style={{ display:'flex', alignItems:'center', gap:10 }}>
+            {isHistory && (
+              <button onClick={onClose}
+                style={{ display:'flex', alignItems:'center', gap:5, background:'none', border:'none',
+                  color:'var(--slate-500)', cursor:'pointer', fontSize:13, padding:0, fontFamily:'inherit' }}>
+                <Icon name="arrowLeft" size={14}/> History
+              </button>
+            )}
+            <div style={{ fontSize:19, fontWeight:600, color:'var(--slate-900)', letterSpacing:'-0.01em' }}>
+              {rows.length} Owners {isHistory ? 'in Record' : 'Extracted'}
+            </div>
+            {isHistory && (
+              <span style={{ background:'var(--slate-100)', color:'var(--slate-500)', fontSize:11,
+                padding:'2px 8px', borderRadius:10, fontWeight:500 }}>History</span>
+            )}
+          </div>
+          <div style={{ fontSize:12.5, color:'var(--slate-400)', marginTop:2, display:'flex', gap:5, alignItems:'center' }}>
+            <Icon name="fileText" size={11} color="var(--slate-400)"/> {fileName}
+          </div>
+        </div>
+        <div style={{ display:'flex', gap:8, alignItems:'center', flexWrap:'wrap' }}>
+          <input type="text" value={searchTerm} onChange={e => setSearchTerm(e.target.value)}
+            placeholder="Search by name..."
+            style={{ padding:'8px 13px', borderRadius:8, border:'1px solid var(--slate-200)',
+              fontSize:13, outline:'none', background:'var(--slate-50)',
+              color:'var(--slate-700)', fontFamily:'inherit', width:180 }}/>
+          <button onClick={downloadExcel}
+            style={{ display:'flex', alignItems:'center', gap:7, padding:'8px 18px', borderRadius:8,
+              border:'none', background:'var(--blue-700)', color:'#fff',
+              cursor:'pointer', fontSize:13, fontWeight:500, fontFamily:'inherit' }}>
+            <Icon name="download" size={14} color="#fff"/> Download Excel ({selectedCount})
+          </button>
+        </div>
+      </div>
+
+      {/* Table */}
+      <div style={{ background:'#fff', borderRadius:12, border:'1px solid var(--slate-200)',
+        overflow:'hidden', marginBottom:'1.1rem', boxShadow:'0 1px 3px rgba(0,0,0,0.04)' }}>
+        <div style={{ overflowX:'auto' }}>
+          <table style={{ width:'100%', borderCollapse:'collapse', fontSize:13.5 }}>
+            <thead>
+              <tr style={{ background:'var(--slate-50)', borderBottom:'1px solid var(--slate-200)' }}>
+                <th style={{ padding:'11px 14px', width:44 }}>
+                  <input type="checkbox" checked={allSelected}
+                    ref={el => { if (el) el.indeterminate = someSelected; }}
+                    onChange={toggleAll}/>
+                </th>
+                <SortTh col="name">Name</SortTh>
+                <SortTh col="relation_type">Relation</SortTh>
+                <SortTh col="relation_name">Relation Name</SortTh>
+                <th style={{ padding:'11px 14px', textAlign:'left', fontWeight:500, color:'var(--slate-500)', fontSize:12.5 }}>Hissa</th>
+                <SortTh col="calculatedArea">Area (Sq Yd)</SortTh>
+                <SortTh col="status">Status</SortTh>
+                <th style={{ padding:'11px 14px', textAlign:'left', fontWeight:500, color:'var(--slate-500)', fontSize:12.5 }}>Remarks</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sorted.map(row => (
+                <tr key={row.id}
+                  style={{ borderBottom:'1px solid var(--slate-100)',
+                    background: selected[row.id] ? '#fff' : 'var(--slate-50)',
+                    opacity: row.status==='Sold (Full)' ? 0.5 : 1,
+                    transition:'opacity 0.2s, background 0.15s', cursor:'pointer' }}
+                  onClick={() => setSelected(s => ({ ...s, [row.id]: !s[row.id] }))}>
+                  <td style={{ padding:'10px 14px' }} onClick={e => e.stopPropagation()}>
+                    <input type="checkbox" checked={!!selected[row.id]}
+                      onChange={() => setSelected(s => ({ ...s, [row.id]: !s[row.id] }))}/>
+                  </td>
+                  <td style={{ padding:'10px 14px', fontWeight:500, color:'var(--slate-800)' }}>{row.name}</td>
+                  <td style={{ padding:'10px 14px', color:'var(--slate-500)' }}>{row.relation_type}</td>
+                  <td style={{ padding:'10px 14px', color:'var(--slate-700)' }}>{row.relation_name}</td>
+                  <td style={{ padding:'10px 14px', color:'var(--slate-500)', fontFamily:"'DM Mono',monospace", fontSize:12.5 }}>{row.hissa}</td>
+                  <td style={{ padding:'10px 14px', color:'var(--blue-700)', fontFamily:"'DM Mono',monospace", fontWeight:500 }}>
+                    {row.calculatedArea.toLocaleString()}
+                  </td>
+                  <td style={{ padding:'10px 14px' }}><StatusBadge status={row.status}/></td>
+                  <td style={{ padding:'10px 14px', color:'var(--slate-500)', maxWidth:220,
+                    overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}
+                    title={row.remarks}>{row.remarks}</td>
+                </tr>
+              ))}
+              {sorted.length === 0 && (
+                <tr><td colSpan={8} style={{ padding:'2rem', textAlign:'center', color:'var(--slate-400)', fontSize:13 }}>
+                  No results match your search.
+                </td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Tally */}
+      <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fit, minmax(180px, 1fr))', gap:12 }}>
+        {[
+          { label:'Total Kul Rakba', val: totalKulRakba.toLocaleString()+' sq yd', color:'var(--slate-800)' },
+          { label:'Selected Area',   val: selectedArea.toLocaleString()+' sq yd',  color:'var(--blue-700)' },
+          { label:'Owners Selected', val: `${selectedCount} / ${rows.length}`,      color:'var(--slate-700)' },
+          { label:'Encumbrances',    val: encumbrances, color: encumbrances>0 ? 'var(--amber-700)' : 'var(--green-700)' },
+        ].map(c => (
+          <div key={c.label} style={{ background:'#fff', borderRadius:10, border:'1px solid var(--slate-200)',
+            padding:'14px 18px', boxShadow:'0 1px 2px rgba(0,0,0,0.03)' }}>
+            <div style={{ fontSize:10.5, fontWeight:600, color:'var(--slate-400)',
+              letterSpacing:'0.06em', textTransform:'uppercase', marginBottom:5 }}>{c.label}</div>
+            <div style={{ fontSize:21, fontWeight:600, color:c.color,
+              fontFamily:"'DM Mono',monospace", letterSpacing:'-0.01em' }}>{c.val}</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ══════════════════════════════════════════════════════
+   HISTORY PANEL
+══════════════════════════════════════════════════════ */
+function HistoryPanel({ onOpen }) {
+  const [history, setHistory] = useState(loadHistory);
+  const [confirm, setConfirm] = useState(null);
+
+  const deleteEntry = id => {
+    const updated = history.filter(h => h.id !== id);
+    setHistory(updated); saveHistory(updated); setConfirm(null);
+  };
+  const clearAll = () => { setHistory([]); saveHistory([]); setConfirm(null); };
+
+  if (history.length === 0) return (
+    <div style={{ background:'#fff', borderRadius:12, border:'1px solid var(--slate-200)',
+      padding:'2rem', textAlign:'center', marginTop:'1.5rem' }}>
+      <div style={{ width:44, height:44, borderRadius:10, background:'var(--slate-100)',
+        display:'flex', alignItems:'center', justifyContent:'center', margin:'0 auto 12px' }}>
+        <Icon name="clock" size={20} color="var(--slate-400)"/>
+      </div>
+      <div style={{ fontSize:14, fontWeight:500, color:'var(--slate-600)', marginBottom:4 }}>No history yet</div>
+      <div style={{ fontSize:13, color:'var(--slate-400)' }}>Processed files will appear here automatically</div>
+    </div>
+  );
+
+  return (
+    <div style={{ marginTop:'1.75rem' }}>
+      {/* Header */}
+      <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:'0.85rem' }}>
+        <div style={{ display:'flex', alignItems:'center', gap:8 }}>
+          <Icon name="clock" size={14} color="var(--slate-500)"/>
+          <span style={{ fontSize:13.5, fontWeight:600, color:'var(--slate-700)' }}>Recent Files</span>
+          <span style={{ background:'var(--slate-200)', color:'var(--slate-600)',
+            fontSize:11, fontWeight:600, padding:'1px 7px', borderRadius:10 }}>{history.length}</span>
+        </div>
+        <button onClick={() => setConfirm('all')}
+          style={{ fontSize:12, color:'var(--red-500)', background:'none', border:'none',
+            cursor:'pointer', fontFamily:'inherit', display:'flex', alignItems:'center', gap:4 }}>
+          <Icon name="trash" size={12} color="var(--red-500)"/> Clear all
+        </button>
+      </div>
+
+      {/* Confirm */}
+      {confirm && (
+        <div style={{ background:'var(--red-50)', border:'1px solid var(--red-100)', borderRadius:10,
+          padding:'12px 16px', marginBottom:10,
+          display:'flex', alignItems:'center', justifyContent:'space-between', gap:10 }}>
+          <span style={{ fontSize:13, color:'var(--red-700)' }}>
+            {confirm==='all' ? 'Clear entire history?' : 'Delete this entry?'}
+          </span>
+          <div style={{ display:'flex', gap:6 }}>
+            <button onClick={() => setConfirm(null)}
+              style={{ padding:'5px 12px', borderRadius:6, border:'1px solid var(--slate-200)',
+                background:'#fff', color:'var(--slate-600)', cursor:'pointer', fontSize:12, fontFamily:'inherit' }}>Cancel</button>
+            <button onClick={() => confirm==='all' ? clearAll() : deleteEntry(confirm)}
+              style={{ padding:'5px 12px', borderRadius:6, border:'none',
+                background:'var(--red-600)', color:'#fff', cursor:'pointer', fontSize:12, fontFamily:'inherit' }}>Delete</button>
+          </div>
+        </div>
+      )}
+
+      {/* List */}
+      <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
+        {history.map(entry => {
+          const encCount = entry.rows.filter(r => r.status !== 'Clear').length;
+          return (
+            <div key={entry.id}
+              style={{ background:'#fff', borderRadius:10, border:'1px solid var(--slate-200)',
+                overflow:'hidden', cursor:'pointer', transition:'border-color 0.15s, box-shadow 0.15s' }}
+              onMouseEnter={e => { e.currentTarget.style.borderColor='var(--blue-300)'; e.currentTarget.style.boxShadow='0 2px 8px rgba(59,130,246,0.08)'; }}
+              onMouseLeave={e => { e.currentTarget.style.borderColor='var(--slate-200)'; e.currentTarget.style.boxShadow='none'; }}>
+              <div style={{ display:'flex', alignItems:'center', gap:12, padding:'13px 16px' }}
+                onClick={() => onOpen(entry)}>
+                {/* Icon */}
+                <div style={{ width:40, height:40, borderRadius:9, background:'var(--blue-50)',
+                  display:'flex', alignItems:'center', justifyContent:'center', flexShrink:0 }}>
+                  <Icon name="fileText" size={19} color="var(--blue-500)"/>
+                </div>
+                {/* Info */}
+                <div style={{ flex:1, minWidth:0 }}>
+                  <div style={{ fontSize:14, fontWeight:500, color:'var(--slate-800)',
+                    whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>
+                    {entry.fileName}
+                  </div>
+                  <div style={{ display:'flex', gap:8, marginTop:3, alignItems:'center', flexWrap:'wrap' }}>
+                    <span style={{ fontSize:12, color:'var(--slate-400)' }}>{entry.date}</span>
+                    <span style={{ fontSize:12, color:'var(--slate-300)' }}>·</span>
+                    <span style={{ fontSize:12, color:'var(--slate-500)', fontWeight:500 }}>
+                      {entry.rows.length} owners
+                    </span>
+                    {encCount > 0 && (
+                      <>
+                        <span style={{ fontSize:12, color:'var(--slate-300)' }}>·</span>
+                        <span style={{ fontSize:12, color:'var(--amber-700)', display:'flex', alignItems:'center', gap:3 }}>
+                          <Icon name="alertTriangle" size={11} color="var(--amber-500)"/>
+                          {encCount} encumbrance{encCount!==1?'s':''}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+                {/* Actions */}
+                <div style={{ display:'flex', alignItems:'center', gap:6, flexShrink:0 }}>
+                  <span style={{ fontSize:12.5, color:'var(--blue-600)', fontWeight:500,
+                    display:'flex', alignItems:'center', gap:3 }}>
+                    View <Icon name="chevronRight" size={13} color="var(--blue-500)"/>
+                  </span>
+                  <button
+                    onClick={e => { e.stopPropagation(); setConfirm(entry.id); }}
+                    style={{ padding:'5px 8px', borderRadius:6, border:'1px solid var(--slate-200)',
+                      background:'none', color:'var(--slate-400)', cursor:'pointer',
+                      display:'flex', alignItems:'center', transition:'color 0.15s' }}
+                    onMouseEnter={e => e.currentTarget.style.color='var(--red-500)'}
+                    onMouseLeave={e => e.currentTarget.style.color='var(--slate-400)'}>
+                    <Icon name="trash" size={13}/>
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/* ══════════════════════════════════════════════════════
+   ANALYZER PAGE
+══════════════════════════════════════════════════════ */
+function AnalyzerPage() {
+  const [phase,       setPhase]       = useState('idle');
+  const [file,        setFile]        = useState(null);
+  const [currentStep, setCurrentStep] = useState(0);
+  const [rows,        setRows]        = useState([]);
+  const [errorMsg,    setErrorMsg]    = useState('');
+  const [dragging,    setDragging]    = useState(false);
+  const [historyView, setHistoryView] = useState(null);
+  const fileRef = useRef();
+
+  const handleFile = useCallback((f) => {
+    if (!f) return;
+    if (f.type !== 'application/pdf') {
+      setErrorMsg('Please upload a valid PDF file (.pdf only).');
+      return;
+    }
+    setFile(f);
+    setErrorMsg('');
+    setHistoryView(null);
+    processFile(f);
+  }, []);
+
+  const processFile = async (f) => {
+    const apiKey = localStorage.getItem('gemini_api_key');
+    if (!apiKey) {
+      setErrorMsg('No Gemini API key configured. Go to Settings and add your key first.');
+      setPhase('error');
+      return;
+    }
+    setPhase('processing');
+
+    for (let i = 0; i < STEPS.length; i++) {
+      setCurrentStep(i);
+      await new Promise(r => setTimeout(r, 800 + Math.random() * 350));
+    }
+
+    let base64;
+    try {
+      base64 = await new Promise((res, rej) => {
+        const reader = new FileReader();
+        reader.onload  = () => res(reader.result.split(',')[1]);
+        reader.onerror = () => rej(new Error('Failed to read file'));
+        reader.readAsDataURL(f);
+      });
+    } catch (err) {
+      setErrorMsg('Could not read the PDF: ' + err.message);
+      setPhase('error'); return;
+    }
+
+    const systemPrompt = localStorage.getItem('system_prompt') || DEFAULT_SYSTEM_PROMPT;
+
+    try {
+      const resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`,
+        {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({
+            contents:[{ parts:[
+              { inline_data:{ mime_type:'application/pdf', data:base64 } },
+              { text: systemPrompt },
+            ]}],
+            generationConfig:{ temperature:0.05, maxOutputTokens:8192 },
+          }),
+        }
+      );
+      if (!resp.ok) {
+        const e = await resp.json();
+        throw new Error(e.error?.message || `HTTP ${resp.status}`);
+      }
+      const data = await resp.json();
+      const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+      const cleaned = rawText.replace(/```json|```/g,'').trim();
+      const parsed  = JSON.parse(cleaned);
+
+      if (!Array.isArray(parsed) || parsed.length === 0)
+        throw new Error('Gemini returned no data. Ensure this is a valid Jamabandi PDF.');
+
+      const processed = parsed.map((row, i) => ({
+        id:             i,
+        name:           row.name            || 'Unknown',
+        relation_type:  row.relation_type   || 'S/O',
+        relation_name:  row.relation_name   || '—',
+        hissa:          `${row.hissa_numerator ?? '?'}/${row.hissa_denominator ?? '?'}`,
+        total_area:     row.total_area       || '—',
+        calculatedArea: Math.round(calcOwnerArea(row.hissa_numerator, row.hissa_denominator, row.total_area)*100)/100,
+        status:         row.status           || 'Clear',
+        remarks:        row.column_8_summary || '—',
+      }));
+
+      setRows(processed);
+      setPhase('done');
+
+      // Save to history
+      const entry = {
+        id:       Date.now(),
+        fileName: f.name,
+        date:     new Date().toLocaleString('en-IN', { day:'2-digit', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' }),
+        rows:     processed,
+      };
+      saveHistory([entry, ...loadHistory()]);
+
+    } catch (err) {
+      setErrorMsg(err.message || 'Unexpected error during processing.');
+      setPhase('error');
+    }
+  };
+
+  const reset = () => {
+    setPhase('idle'); setFile(null); setRows([]);
+    setErrorMsg(''); setCurrentStep(0); setHistoryView(null);
+  };
+
+  const onDrop     = useCallback(e => { e.preventDefault(); setDragging(false); handleFile(e.dataTransfer.files[0]); }, [handleFile]);
+  const onDragOver  = e => { e.preventDefault(); setDragging(true); };
+  const onDragLeave = () => setDragging(false);
+
+  /* Viewing a history entry */
+  if (historyView) return (
+    <div style={{ maxWidth:1060, margin:'0 auto', padding:'2rem 1.25rem' }}>
+      <ResultsTable rows={historyView.rows} fileName={historyView.fileName}
+        onClose={() => setHistoryView(null)} isHistory={true}/>
+    </div>
+  );
+
+  return (
+    <div style={{ maxWidth:1060, margin:'0 auto', padding:'2rem 1.25rem' }}>
+
+      {/* HERO */}
+      {phase==='idle' && (
+        <div className="fade-in" style={{ textAlign:'center', marginBottom:'2.5rem' }}>
+          <div style={{ display:'inline-flex', alignItems:'center', gap:7,
+            background:'var(--blue-50)', border:'1px solid var(--blue-200)',
+            borderRadius:20, padding:'4px 14px', fontSize:12.5,
+            color:'var(--blue-700)', marginBottom:'1.25rem', fontWeight:500 }}>
+            <Icon name="fileText" size={13} color="var(--blue-600)"/>
+            Revenue Record Analyzer · Powered by Gemini AI
+          </div>
+          <h1 style={{ fontSize:34, fontWeight:600, color:'var(--slate-900)',
+            lineHeight:1.15, marginBottom:10, letterSpacing:'-0.025em' }}>
+            Parse. Calculate. Export.
+          </h1>
+          <p style={{ fontSize:15.5, color:'var(--slate-500)', maxWidth:460, margin:'0 auto', lineHeight:1.65 }}>
+            Upload a Jamabandi PDF to extract all owner records, compute hissa areas,
+            detect encumbrances, and export a clean Excel report.
+          </p>
+        </div>
+      )}
+
+      {/* ERROR */}
+      {errorMsg && (
+        <div className="fade-in" style={{ display:'flex', alignItems:'flex-start', gap:10,
+          background:'var(--red-50)', border:'1px solid #FCA5A5', borderRadius:10,
+          padding:'12px 16px', marginBottom:'1.25rem', color:'var(--red-700)', fontSize:13.5 }}>
+          <Icon name="alertTriangle" size={16} color="#B91C1C" style={{ marginTop:1, flexShrink:0 }}/>
+          <div style={{ flex:1 }}>{errorMsg}</div>
+          <button onClick={reset}
+            style={{ background:'none', border:'none', cursor:'pointer',
+              color:'var(--red-500)', fontSize:13, fontFamily:'inherit', fontWeight:500 }}>
+            Try Again
+          </button>
+        </div>
+      )}
+
+      {/* UPLOAD */}
+      {phase==='idle' && (
+        <div className="fade-in"
+          onClick={() => fileRef.current.click()}
+          onDrop={onDrop} onDragOver={onDragOver} onDragLeave={onDragLeave}
+          style={{ border:`2px dashed ${dragging?'var(--blue-400)':'var(--slate-300)'}`,
+            borderRadius:16, padding:'3.5rem 2rem', textAlign:'center', cursor:'pointer',
+            background: dragging ? 'var(--blue-50)' : '#fff',
+            transition:'all 0.2s', marginBottom:'1.25rem' }}>
+          <input ref={fileRef} type="file" accept=".pdf" style={{ display:'none' }}
+            onChange={e => handleFile(e.target.files[0])}/>
+          <div style={{ width:60, height:60, borderRadius:14,
+            background: dragging ? 'var(--blue-100)' : 'var(--blue-50)',
+            display:'flex', alignItems:'center', justifyContent:'center',
+            margin:'0 auto 1.25rem', transition:'background 0.2s' }}>
+            <Icon name="upload" size={26} color={dragging?'var(--blue-700)':'var(--blue-500)'}/>
+          </div>
+          <div style={{ fontSize:16, fontWeight:500, color:'var(--slate-700)', marginBottom:5 }}>
+            {dragging ? 'Drop to upload' : 'Drop your Jamabandi PDF here'}
+          </div>
+          <div style={{ fontSize:13, color:'var(--slate-400)' }}>or click to browse · PDF files only</div>
+        </div>
+      )}
+
+      {/* PROCESSING */}
+      {phase==='processing' && (
+        <div className="fade-in" style={{ background:'#fff', borderRadius:16,
+          border:'1px solid var(--slate-200)', padding:'2.5rem 2rem',
+          textAlign:'center', marginBottom:'1.25rem', boxShadow:'0 1px 4px rgba(0,0,0,0.05)' }}>
+          <div style={{ fontSize:16, fontWeight:600, color:'var(--slate-800)', marginBottom:4 }}>Processing Document</div>
+          <div style={{ fontSize:13, color:'var(--slate-400)', marginBottom:'2.5rem',
+            display:'flex', alignItems:'center', justifyContent:'center', gap:6 }}>
+            <Icon name="fileText" size={13} color="var(--slate-400)"/> {file?.name}
+          </div>
+          <div style={{ display:'flex', flexDirection:'column', gap:14, maxWidth:420, margin:'0 auto' }}>
+            {STEPS.map((step, i) => {
+              const done = i < currentStep, active = i === currentStep;
+              return (
+                <div key={step.id} className={active?'slide-in':''}
+                  style={{ display:'flex', alignItems:'flex-start', gap:14,
+                    opacity: i>currentStep ? 0.3 : 1, transition:'opacity 0.5s' }}>
+                  <div style={{ width:30, height:30, borderRadius:'50%', flexShrink:0,
+                    display:'flex', alignItems:'center', justifyContent:'center',
+                    background: done?'var(--blue-600)':active?'var(--blue-50)':'var(--slate-100)',
+                    border: active?'2px solid var(--blue-200)':'none', transition:'all 0.4s' }}>
+                    {done  ? <Icon name="check" size={14} color="#fff"/>
+                    : active ? <span style={{ width:9,height:9,borderRadius:'50%',background:'var(--blue-500)',animation:'pulse 1.1s ease-in-out infinite',display:'block' }}/>
+                    :          <span style={{ width:8,height:8,borderRadius:'50%',background:'var(--slate-300)',display:'block' }}/>}
+                  </div>
+                  <div style={{ textAlign:'left', paddingTop:3 }}>
+                    <div style={{ fontSize:14, fontWeight:active?600:400,
+                      color: done?'var(--slate-600)':active?'var(--blue-700)':'var(--slate-400)' }}>
+                      {step.label}
+                    </div>
+                    {active && <div style={{ fontSize:12, color:'var(--slate-400)', marginTop:2 }}>{step.desc}</div>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <div style={{ marginTop:'2rem', fontSize:12, color:'var(--slate-400)' }}>
+            This may take 15–30 seconds depending on document size
+          </div>
+        </div>
+      )}
+
+      {/* DONE */}
+      {phase==='done' && (
+        <>
+          <div style={{ display:'flex', justifyContent:'flex-end', marginBottom:'0.75rem' }}>
+            <button onClick={reset}
+              style={{ padding:'7px 14px', borderRadius:8, border:'1px solid var(--slate-200)',
+                background:'#fff', color:'var(--slate-600)', cursor:'pointer',
+                fontSize:13, fontFamily:'inherit', display:'flex', alignItems:'center', gap:5 }}>
+              <Icon name="upload" size={13}/> New File
+            </button>
+          </div>
+          <ResultsTable rows={rows} fileName={file?.name} isHistory={false}/>
+        </>
+      )}
+
+      {/* HISTORY (idle only) */}
+      {phase==='idle' && <HistoryPanel onOpen={entry => setHistoryView(entry)}/>}
+    </div>
+  );
+}
+
+/* ── HEADER ── */
+function Header({ navigate, route }) {
+  const onSettings = route === '#/settings';
+  return (
+    <header style={{ background:'#fff', borderBottom:'1px solid var(--slate-100)',
+      position:'sticky', top:0, zIndex:100 }}>
+      <div style={{ maxWidth:1060, margin:'0 auto', padding:'0 1.25rem',
+        height:58, display:'flex', alignItems:'center', justifyContent:'space-between' }}>
+        <div style={{ display:'flex', alignItems:'center', gap:9 }}>
+          <div style={{ width:30, height:30, borderRadius:7, background:'var(--blue-700)',
+            display:'flex', alignItems:'center', justifyContent:'center' }}>
+            <Icon name="fileText" size={15} color="#fff"/>
+          </div>
+          <div>
+            <div style={{ fontSize:14.5, fontWeight:600, color:'var(--slate-900)', letterSpacing:'-0.015em', lineHeight:1.2 }}>Jamabandi Analyzer</div>
+            <div style={{ fontSize:10.5, color:'var(--slate-400)', fontWeight:400, letterSpacing:'0.02em' }}>REVENUE RECORD INTELLIGENCE</div>
+          </div>
+        </div>
+        <button onClick={() => navigate(onSettings ? '#/' : '#/settings')}
+          style={{ display:'flex', alignItems:'center', gap:6,
+            background: onSettings ? 'var(--blue-50)' : 'transparent',
+            border:`1px solid ${onSettings ? 'var(--blue-200)' : 'transparent'}`,
+            borderRadius:8, padding:'7px 13px', cursor:'pointer',
+            color: onSettings ? 'var(--blue-700)' : 'var(--slate-500)',
+            fontSize:13.5, fontWeight:500, fontFamily:'inherit', transition:'all 0.15s' }}>
+          <Icon name="settings" size={15}/> Settings
+        </button>
+      </div>
+    </header>
+  );
+}
+
+/* ══════════════════════════════════════════════════════
+   PASSWORD GATE
+   Default password: JamabandiApp@2025
+   To change: update PASS_HASH below with the SHA-256
+   hex digest of your new password.
+   Generator: https://emn178.github.io/online-tools/sha256.html
+══════════════════════════════════════════════════════ */
+const PASS_HASH = 'fb803e41256cc1998f38375ab0c1841967739f959df57bcabe768e579f296b15';
+// ^ SHA-256 of "JamabandiApp@2025"
+
+async function sha256(str) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2,'0')).join('');
+}
+
+const SESSION_KEY = 'jama_auth';
+
+function LoginScreen({ onAuth }) {
+  const [pw,        setPw]        = useState('');
+  const [showPw,    setShowPw]    = useState(false);
+  const [status,    setStatus]    = useState('idle'); // idle | checking | error
+  const [shake,     setShake]     = useState(false);
+  const inputRef = useRef();
+
+  useEffect(() => { inputRef.current?.focus(); }, []);
+
+  const attempt = async () => {
+    if (!pw.trim()) return;
+    setStatus('checking');
+    const hash = await sha256(pw);
+    if (hash === PASS_HASH) {
+      sessionStorage.setItem(SESSION_KEY, '1');
+      onAuth();
+    } else {
+      setStatus('error');
+      setShake(true);
+      setTimeout(() => setShake(false), 600);
+      setTimeout(() => setStatus('idle'), 2000);
+      setPw('');
+      inputRef.current?.focus();
+    }
+  };
+
+  const onKey = e => { if (e.key === 'Enter') attempt(); };
+
+  return (
+    <div style={{
+      minHeight:'100vh', background:'var(--slate-900)',
+      display:'flex', alignItems:'center', justifyContent:'center',
+      padding:'1.5rem',
+    }}>
+      <style>{`
+        @keyframes shake {
+          0%,100%{transform:translateX(0)}
+          20%{transform:translateX(-8px)}
+          40%{transform:translateX(8px)}
+          60%{transform:translateX(-5px)}
+          80%{transform:translateX(5px)}
+        }
+        .shake { animation: shake 0.5s ease; }
+        @keyframes loginFade {
+          from{opacity:0;transform:translateY(16px)}
+          to{opacity:1;transform:translateY(0)}
+        }
+        .login-card { animation: loginFade 0.45s ease forwards; }
+      `}</style>
+
+      <div className={`login-card${shake?' shake':''}`}
+        style={{
+          width:'100%', maxWidth:400,
+          background:'#fff', borderRadius:20,
+          boxShadow:'0 24px 64px rgba(0,0,0,0.35)',
+          overflow:'hidden',
+        }}>
+
+        {/* Top accent bar */}
+        <div style={{ height:5, background:'linear-gradient(90deg, var(--blue-600), var(--blue-400))' }}/>
+
+        <div style={{ padding:'2.5rem 2rem 2rem' }}>
+          {/* Logo */}
+          <div style={{ display:'flex', flexDirection:'column', alignItems:'center', marginBottom:'2rem' }}>
+            <div style={{ width:52, height:52, borderRadius:14, background:'var(--blue-700)',
+              display:'flex', alignItems:'center', justifyContent:'center', marginBottom:14,
+              boxShadow:'0 4px 16px rgba(29,78,216,0.35)' }}>
+              <Icon name="fileText" size={24} color="#fff"/>
+            </div>
+            <div style={{ fontSize:19, fontWeight:700, color:'var(--slate-900)', letterSpacing:'-0.02em' }}>
+              Jamabandi Analyzer
+            </div>
+            <div style={{ fontSize:12, color:'var(--slate-400)', marginTop:3, letterSpacing:'0.05em', textTransform:'uppercase' }}>
+              Revenue Record Intelligence
+            </div>
+          </div>
+
+          {/* Lock icon + label */}
+          <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:'1.25rem' }}>
+            <div style={{ flex:1, height:1, background:'var(--slate-200)' }}/>
+            <div style={{ display:'flex', alignItems:'center', gap:6, fontSize:12,
+              color:'var(--slate-400)', fontWeight:500, letterSpacing:'0.04em' }}>
+              <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+                <path d="M7 11V7a5 5 0 0110 0v4"/>
+              </svg>
+              PROTECTED ACCESS
+            </div>
+            <div style={{ flex:1, height:1, background:'var(--slate-200)' }}/>
+          </div>
+
+          {/* Password field */}
+          <div style={{ marginBottom:12 }}>
+            <label style={{ display:'block', fontSize:12.5, fontWeight:500,
+              color:'var(--slate-600)', marginBottom:6 }}>Password</label>
+            <div style={{ position:'relative' }}>
+              <input
+                ref={inputRef}
+                type={showPw ? 'text' : 'password'}
+                value={pw}
+                onChange={e => { setPw(e.target.value); setStatus('idle'); }}
+                onKeyDown={onKey}
+                placeholder="Enter your password"
+                style={{
+                  width:'100%', padding:'11px 42px 11px 14px',
+                  borderRadius:9, fontSize:14, fontFamily:'inherit',
+                  border: status==='error'
+                    ? '1.5px solid var(--red-400)'
+                    : '1.5px solid var(--slate-200)',
+                  outline:'none', background:'var(--slate-50)',
+                  color:'var(--slate-800)', transition:'border-color 0.2s',
+                }}
+              />
+              <button onClick={() => setShowPw(v=>!v)}
+                style={{ position:'absolute', right:12, top:'50%', transform:'translateY(-50%)',
+                  background:'none', border:'none', cursor:'pointer',
+                  color:'var(--slate-400)', padding:2 }}>
+                <Icon name={showPw?'eyeOff':'eye'} size={15}/>
+              </button>
+            </div>
+            {status==='error' && (
+              <div style={{ display:'flex', alignItems:'center', gap:5, marginTop:6,
+                fontSize:12.5, color:'var(--red-600)' }}>
+                <Icon name="x" size={13} color="var(--red-500)"/> Incorrect password. Try again.
+              </div>
+            )}
+          </div>
+
+          {/* Submit */}
+          <button onClick={attempt} disabled={status==='checking'}
+            style={{
+              width:'100%', padding:'12px', borderRadius:9, border:'none',
+              background: status==='checking' ? 'var(--blue-400)' : 'var(--blue-700)',
+              color:'#fff', cursor: status==='checking' ? 'not-allowed' : 'pointer',
+              fontSize:14.5, fontWeight:600, fontFamily:'inherit',
+              display:'flex', alignItems:'center', justifyContent:'center', gap:8,
+              transition:'background 0.2s', letterSpacing:'0.01em',
+            }}>
+            {status==='checking'
+              ? <><span style={{ width:15,height:15,border:'2px solid rgba(255,255,255,0.4)',
+                  borderTopColor:'#fff',borderRadius:'50%',display:'inline-block',
+                  animation:'spin 0.7s linear infinite' }}/> Verifying...</>
+              : 'Sign In'}
+          </button>
+
+          <p style={{ textAlign:'center', fontSize:11.5, color:'var(--slate-400)',
+            marginTop:'1.5rem', lineHeight:1.6 }}>
+            This tool is for authorised use only.<br/>
+            Contact your administrator if you need access.
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ── APP ── */
+function App() {
+  const [authed, setAuthed] = useState(() => sessionStorage.getItem(SESSION_KEY) === '1');
+  const { route, navigate } = useRoute();
+
+  if (!authed) return <LoginScreen onAuth={() => setAuthed(true)}/>;
+
+  return (
+    <div style={{ minHeight:'100vh', background:'var(--slate-50)' }}>
+      <Header navigate={navigate} route={route}/>
+      {route==='#/settings' ? <SettingsPage navigate={navigate}/> : <AnalyzerPage/>}
+    </div>
+  );
+}
+
+ReactDOM.render(<App/>, document.getElementById('root'));
+</script>
+</body>
+</html>
