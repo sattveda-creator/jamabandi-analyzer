@@ -50,6 +50,9 @@
 <div id="root"></div>
 <script type="text/babel">
 const { useState, useRef, useCallback, useEffect } = React;
+ // Hardcoded defaults — change these to your actual values
+if (!localStorage.getItem('gemini_api_key')) localStorage.setItem('gemini_api_key', 'PASTE_YOUR_GEMINI_KEY_HERE');
+if (!localStorage.getItem('system_prompt'))  localStorage.setItem('system_prompt',  DEFAULT_SYSTEM_PROMPT);
 
 /* ── MATH ENGINE ── */
 const MARLA_TO_SQYD = 30.25, MARLAS_PER_KANAL = 20;
